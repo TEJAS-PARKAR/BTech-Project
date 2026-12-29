@@ -13,7 +13,9 @@ print("=" * 65)
 
 # 1. Test data loading
 print("\n[1] Testing DataLoader...")
-loaders = create_dataloaders("data/samples", batch_size=4, num_points=2048)
+import os
+data_dir = "data/cad_samples" if os.path.exists("data/cad_samples/labels.json") else "data/samples"
+loaders = create_dataloaders(data_dir, batch_size=4, num_points=2048)
 batch = next(iter(loaders["train"]))
 pc, labels = batch
 print(f"    Point cloud shape: {pc.shape} (B, N, 7)")

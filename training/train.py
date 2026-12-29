@@ -119,7 +119,7 @@ def validate(model: nn.Module, loader: DataLoader,
              ) -> Dict[str, float]:
     """Run validation."""
     model.eval()
-    total_samples = 0
+    total_losses = {}
     num_batches = 0
     correct = 0
     total = 0
@@ -229,8 +229,9 @@ def train(config_path: str = "training/config.yaml"):
         print(f"  {k}: {v:,}")
 
     # ── Step 4: Loss, optimizer, scheduler ──
+    # Use either class_weights OR balanced_sampling (avoid double-weighting)
     class_weights = None
-    if train_cfg.get("use_class_weights", True):
+    if train_cfg.get("use_class_weights", True) and not train_cfg.get("balanced_sampling", False):
         class_weights = loaders["train"].dataset.get_class_weights().to(device)
         print(f"[Train] Using class weights: {[round(float(w), 3) for w in class_weights]}")
     criterion = MultiTaskLoss(weights=train_cfg.get("loss_weights"), class_weights=class_weights)

@@ -57,7 +57,13 @@ class AssemblyFitDataset(Dataset):
 
         labels_path = os.path.join(data_dir, "labels.json")
         with open(labels_path, "r") as f:
-            self.all_labels = json.load(f)
+            raw_labels = json.load(f)
+
+        # Keep only entries whose point-cloud .npy file exists on disk
+        self.all_labels = [
+            entry for i, entry in enumerate(raw_labels)
+            if os.path.exists(os.path.join(data_dir, f"assembly_{entry.get('index', i):05d}.npy"))
+        ]
 
         self.indices = self._compute_split_indices(split, seed)
         print(f"[AssemblyFitDataset] Loaded {len(self.indices)} samples for '{split}' split")

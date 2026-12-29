@@ -54,7 +54,7 @@ training:
   lr_gamma: 0.5
   warmup_epochs: 3
   use_class_weights: true
-  balanced_sampling: true
+  balanced_sampling: false
   seed: 42
 
   loss_weights:

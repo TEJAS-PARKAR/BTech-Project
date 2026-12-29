@@ -186,8 +186,8 @@ class AssemblyRelationModule(nn.Module):
         self.cross_attn_a_to_b = CrossPartAttention(hidden_dim, num_heads, dropout)
         self.cross_attn_b_to_a = CrossPartAttention(hidden_dim, num_heads, dropout)
 
-        # Interface extractor
-        self.interface_extractor = InterfaceExtractor(interface_threshold=0.15)
+        # Interface extractor (0.03 = 3 mm in decimeter-scaled coordinates)
+        self.interface_extractor = InterfaceExtractor(interface_threshold=0.03)
 
         # Fusion: [global_a (hidden_dim) + global_b (hidden_dim) + global_feat (1024) + interface_feats (6)]
         fusion_input_dim = hidden_dim * 2 + 1024 + 6
