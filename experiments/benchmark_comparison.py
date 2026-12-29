@@ -1,299 +1,238 @@
 """
 Benchmark Comparison
 =====================
-Compare our PointNet++ Assembly Fit Risk Model against baseline methods:
-  1. Random Baseline
-  2. MLP on hand-crafted geometric features (no point cloud learning)
-  3. Standard PointNet (global only, no hierarchical SA)
-
-Also visualises the comparison in a summary table and bar chart.
+Compares three approaches on the exact same test split and metrics:
+  1. Traditional Geometric Calculation Baseline (direct point-cloud geometry)
+  2. PointNet++ WITHOUT Assembly Relationship Module
+  3. PointNet++ WITH Assembly Relationship Module
 """
 
+from __future__ import annotations
+
+import json
 import os
 import sys
-import json
+from typing import Dict
+
 import numpy as np
 import torch
 import torch.nn as nn
-from sklearn.metrics import accuracy_score, f1_score, mean_squared_error
-from typing import Dict
+from scipy.spatial import cKDTree
+from sklearn.metrics import (
+    accuracy_score,
+    balanced_accuracy_score,
+    f1_score,
+    mean_absolute_error,
+    mean_squared_error,
+)
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from data.dataset import create_dataloaders
+from models.backbone import PointNet2Backbone
+from models.risk_predictor import AssemblyFitRiskModel, MultiTaskLoss, RiskPredictionHead
 
 
 # ──────────────────────────────────────────────
-# Baseline 1: Random Predictor
+# 1. Traditional Geometric Calculation Baseline
 # ──────────────────────────────────────────────
 
-def random_baseline(loader) -> Dict[str, float]:
-    """Random predictions as a lower-bound baseline."""
-    all_true_risk = []
-    all_true_interf = []
-    all_true_clear = []
-    all_true_align = []
-    all_true_fail = []
+def traditional_geometric_baseline(loader, coord_scale: float = 100.0) -> Dict[str, float]:
+    """
+    Direct geometric baseline from raw point-cloud coordinates (no neural network).
+    Computes nearest-neighbor separation, XY centroid offset, and opposing normal
+    alignment to estimate fit risks using deterministic geometric heuristics.
+    """
+    preds_all = {k: [] for k in ["interference_risk", "clearance_risk", "alignment_risk", "overall_risk_score", "risk_level"]}
+    targets_all = {k: [] for k in preds_all}
 
-    for _, labels in loader:
-        all_true_risk.extend(labels["risk_level"].numpy().tolist())
-        all_true_interf.extend(labels["interference_risk"].numpy().tolist())
-        all_true_clear.extend(labels["clearance_risk"].numpy().tolist())
-        all_true_align.extend(labels["alignment_risk"].numpy().tolist())
-        all_true_fail.extend(labels["failure_prob"].numpy().tolist())
-
-    n = len(all_true_risk)
-    pred_risk = np.random.randint(0, 3, n)
-    pred_interf = np.random.uniform(0, 1, n)
-    pred_clear = np.random.uniform(0, 1, n)
-    pred_align = np.random.uniform(0, 1, n)
-    pred_fail = np.random.uniform(0, 1, n)
-
-    return {
-        "method": "Random Baseline",
-        "accuracy": accuracy_score(all_true_risk, pred_risk),
-        "f1_macro": f1_score(all_true_risk, pred_risk, average="macro", zero_division=0),
-        "interf_rmse": np.sqrt(mean_squared_error(all_true_interf, pred_interf)),
-        "clear_rmse": np.sqrt(mean_squared_error(all_true_clear, pred_clear)),
-        "align_rmse": np.sqrt(mean_squared_error(all_true_align, pred_align)),
-        "fail_rmse": np.sqrt(mean_squared_error(all_true_fail, pred_fail)),
-    }
-
-
-# ──────────────────────────────────────────────
-# Baseline 2: Simple MLP on hand-crafted features
-# ──────────────────────────────────────────────
-
-class HandcraftedMLPBaseline(nn.Module):
-    """MLP baseline using hand-crafted geometric statistics instead of learned features."""
-
-    def __init__(self):
-        super().__init__()
-        # Input: 12 hand-crafted features
-        self.mlp = nn.Sequential(
-            nn.Linear(12, 64),
-            nn.ReLU(),
-            nn.Linear(64, 32),
-            nn.ReLU(),
-        )
-        self.interf_head = nn.Sequential(nn.Linear(32, 1), nn.Sigmoid())
-        self.clear_head = nn.Sequential(nn.Linear(32, 1), nn.Sigmoid())
-        self.align_head = nn.Sequential(nn.Linear(32, 1), nn.Sigmoid())
-        self.fail_head = nn.Sequential(nn.Linear(32, 1), nn.Sigmoid())
-        self.cls_head = nn.Linear(32, 3)
-
-    def extract_features(self, point_cloud: torch.Tensor) -> torch.Tensor:
-        """Extract hand-crafted features from raw point cloud."""
-        B = point_cloud.shape[0]
-        features = []
-        for b in range(B):
-            pc = point_cloud[b]
-            xyz = pc[:, :3]
-            normals = pc[:, 3:6]
+    for pc_batch, labels in loader:
+        pc_np = pc_batch.numpy()
+        for i in range(len(pc_np)):
+            pc = pc_np[i]
+            xyz = pc[:, :3] * coord_scale
             pids = pc[:, 6]
             mask_a = pids == 0
             mask_b = pids != 0
 
-            # Stats
-            centroid_a = xyz[mask_a].mean(0) if mask_a.any() else torch.zeros(3)
-            centroid_b = xyz[mask_b].mean(0) if mask_b.any() else torch.zeros(3)
-            dist = torch.norm(centroid_a - centroid_b)
-            spread_a = xyz[mask_a].std() if mask_a.any() else torch.tensor(0.0)
-            spread_b = xyz[mask_b].std() if mask_b.any() else torch.tensor(0.0)
+            if mask_a.any() and mask_b.any():
+                xyz_a, xyz_b = xyz[mask_a], xyz[mask_b]
+                tree_b = cKDTree(xyz_b)
+                dists, _ = tree_b.query(xyz_a, k=1)
+                min_sep = float(dists.min())
+                p5_sep = float(np.percentile(dists, 5))
+                xy_offset = float(np.linalg.norm(xyz_a[:, :2].mean(axis=0) - xyz_b[:, :2].mean(axis=0)))
 
-            # Normal alignment
-            mean_norm_a = normals[mask_a].mean(0) if mask_a.any() else torch.zeros(3)
-            mean_norm_b = normals[mask_b].mean(0) if mask_b.any() else torch.zeros(3)
-            norm_dot = (mean_norm_a * mean_norm_b).sum()
+                # Heuristic mapping from physical distances (mm)
+                interf = float(np.clip((0.15 - min_sep) / 0.15, 0.0, 1.0))
+                clear = float(np.clip((p5_sep - 0.15) / 0.45, 0.0, 1.0))
+                align = float(np.clip(xy_offset / 0.60, 0.0, 1.0))
+            else:
+                interf, clear, align = 0.0, 0.0, 0.0
 
-            feat = torch.stack([
-                dist, spread_a, spread_b, norm_dot,
-                centroid_a[0], centroid_a[1], centroid_a[2],
-                centroid_b[0], centroid_b[1], centroid_b[2],
-                mask_a.float().mean(), mask_b.float().mean(),
-            ])
-            features.append(feat)
+            overall = float(np.clip(0.40 * interf + 0.25 * clear + 0.35 * align, 0.0, 1.0))
+            level = 0 if overall < 0.33 else (1 if overall < 0.66 else 2)
 
-        return torch.stack(features)
+            preds_all["interference_risk"].append(interf)
+            preds_all["clearance_risk"].append(clear)
+            preds_all["alignment_risk"].append(align)
+            preds_all["overall_risk_score"].append(overall)
+            preds_all["risk_level"].append(level)
 
-    def forward(self, point_cloud):
-        feats = self.extract_features(point_cloud)
-        feats = feats.to(point_cloud.device)
-        h = self.mlp(feats)
-        return {
-            "interference_risk": self.interf_head(h).squeeze(-1),
-            "clearance_risk": self.clear_head(h).squeeze(-1),
-            "alignment_risk": self.align_head(h).squeeze(-1),
-            "failure_prob": self.fail_head(h).squeeze(-1),
-            "risk_logits": self.cls_head(h),
-            "risk_level": self.cls_head(h).argmax(-1),
-        }
+        for k in preds_all:
+            key = "failure_prob" if k == "overall_risk_score" and k not in labels else k
+            targets_all[k].extend(labels[key].numpy().tolist())
+
+    return _summarize_metrics("1. Traditional Geometric Baseline", preds_all, targets_all)
 
 
 # ──────────────────────────────────────────────
-# Baseline 3: Vanilla PointNet (no hierarchy)
+# 2. PointNet++ WITHOUT Assembly Relation Module
 # ──────────────────────────────────────────────
 
-class VanillaPointNet(nn.Module):
-    """Standard PointNet without hierarchical set abstraction."""
+class PointNet2WithoutRelation(nn.Module):
+    """Ablation model: PointNet++ backbone directly feeding RiskPredictionHead."""
 
-    def __init__(self):
+    def __init__(self, part_embed_dim: int = 16, max_parts: int = 8, dropout: float = 0.3):
         super().__init__()
-        self.mlp1 = nn.Sequential(
-            nn.Linear(7, 64), nn.ReLU(),
-            nn.Linear(64, 128), nn.ReLU(),
-            nn.Linear(128, 256), nn.ReLU(),
-            nn.Linear(256, 512), nn.ReLU(),
+        self.backbone = PointNet2Backbone(part_embed_dim=part_embed_dim, max_parts=max_parts)
+        self.risk_head = RiskPredictionHead(
+            input_dim=self.backbone.global_feat_dim,
+            hidden_dims=[256, 128],
+            dropout=dropout,
         )
-        self.head = nn.Sequential(
-            nn.Linear(512, 256), nn.ReLU(), nn.Dropout(0.3),
-            nn.Linear(256, 128), nn.ReLU(),
-        )
-        self.interf_head = nn.Sequential(nn.Linear(128, 1), nn.Sigmoid())
-        self.clear_head = nn.Sequential(nn.Linear(128, 1), nn.Sigmoid())
-        self.align_head = nn.Sequential(nn.Linear(128, 1), nn.Sigmoid())
-        self.fail_head = nn.Sequential(nn.Linear(128, 1), nn.Sigmoid())
-        self.cls_head = nn.Linear(128, 3)
 
-    def forward(self, point_cloud):
-        h = self.mlp1(point_cloud)         # (B, N, 512)
-        h = h.max(dim=1)[0]               # (B, 512) global max pool
-        h = self.head(h)
-        return {
-            "interference_risk": self.interf_head(h).squeeze(-1),
-            "clearance_risk": self.clear_head(h).squeeze(-1),
-            "alignment_risk": self.align_head(h).squeeze(-1),
-            "failure_prob": self.fail_head(h).squeeze(-1),
-            "risk_logits": self.cls_head(h),
-            "risk_level": self.cls_head(h).argmax(-1),
-        }
+    def forward(self, point_cloud: torch.Tensor) -> Dict[str, torch.Tensor]:
+        out = self.backbone(point_cloud)
+        preds = self.risk_head(out["global_feat"])
+        preds["trans_input"] = None
+        preds["trans_feat"] = None
+        return preds
 
 
-# ──────────────────────────────────────────────
-# Training & evaluation helper
-# ──────────────────────────────────────────────
-
-def train_and_evaluate_baseline(model, train_loader, test_loader,
-                                 device, epochs=30, method_name="Baseline"):
-    """Quick train + eval for a baseline model."""
-    model = model.to(device)
-    optimizer = torch.optim.Adam(model.parameters(), lr=0.001)
-    mse = nn.MSELoss()
-    ce = nn.CrossEntropyLoss()
-
-    model.train()
-    for epoch in range(epochs):
-        for pc, labels in train_loader:
-            pc = pc.to(device)
-            labels = {k: v.to(device) for k, v in labels.items()}
-            optimizer.zero_grad()
-            preds = model(pc)
-            loss = (mse(preds["interference_risk"], labels["interference_risk"]) +
-                    mse(preds["clearance_risk"], labels["clearance_risk"]) +
-                    mse(preds["alignment_risk"], labels["alignment_risk"]) +
-                    ce(preds["risk_logits"], labels["risk_level"]))
-            loss.backward()
-            optimizer.step()
-
-    # Evaluate
-    model.eval()
-    all_preds = {k: [] for k in ["interference_risk", "clearance_risk",
-                                   "alignment_risk", "failure_prob", "risk_level"]}
-    all_targets = {k: [] for k in all_preds.keys()}
-
-    with torch.no_grad():
-        for pc, labels in test_loader:
-            pc = pc.to(device)
-            preds = model(pc)
-            for k in all_preds:
-                all_preds[k].extend(preds[k].cpu().numpy().tolist())
-                all_targets[k].extend(labels[k].numpy().tolist())
-
+def _summarize_metrics(method: str, preds: Dict, targets: Dict) -> Dict[str, float]:
+    y_true = targets["risk_level"]
+    y_pred = preds["risk_level"]
     return {
-        "method": method_name,
-        "accuracy": accuracy_score(all_targets["risk_level"], all_preds["risk_level"]),
-        "f1_macro": f1_score(all_targets["risk_level"], all_preds["risk_level"],
-                             average="macro", zero_division=0),
-        "interf_rmse": np.sqrt(mean_squared_error(all_targets["interference_risk"],
-                                                    all_preds["interference_risk"])),
-        "clear_rmse": np.sqrt(mean_squared_error(all_targets["clearance_risk"],
-                                                   all_preds["clearance_risk"])),
-        "align_rmse": np.sqrt(mean_squared_error(all_targets["alignment_risk"],
-                                                   all_preds["alignment_risk"])),
-        "fail_rmse": np.sqrt(mean_squared_error(all_targets["failure_prob"],
-                                                  all_preds["failure_prob"])),
+        "method": method,
+        "accuracy": float(accuracy_score(y_true, y_pred)),
+        "balanced_accuracy": float(balanced_accuracy_score(y_true, y_pred)),
+        "f1_macro": float(f1_score(y_true, y_pred, average="macro", zero_division=0)),
+        "interf_mae": float(mean_absolute_error(targets["interference_risk"], preds["interference_risk"])),
+        "interf_rmse": float(np.sqrt(mean_squared_error(targets["interference_risk"], preds["interference_risk"]))),
+        "clear_mae": float(mean_absolute_error(targets["clearance_risk"], preds["clearance_risk"])),
+        "clear_rmse": float(np.sqrt(mean_squared_error(targets["clearance_risk"], preds["clearance_risk"]))),
+        "align_mae": float(mean_absolute_error(targets["alignment_risk"], preds["alignment_risk"])),
+        "align_rmse": float(np.sqrt(mean_squared_error(targets["alignment_risk"], preds["alignment_risk"]))),
+        "overall_mae": float(mean_absolute_error(targets["overall_risk_score"], preds["overall_risk_score"])),
+        "overall_rmse": float(np.sqrt(mean_squared_error(targets["overall_risk_score"], preds["overall_risk_score"]))),
     }
 
 
-# ──────────────────────────────────────────────
-# Main comparison
-# ──────────────────────────────────────────────
+def train_and_evaluate_model(
+    model: nn.Module,
+    train_loader,
+    test_loader,
+    device: torch.device,
+    method_name: str,
+    epochs: int = 15,
+    class_weights: torch.Tensor = None,
+) -> Dict[str, float]:
+    model = model.to(device)
+    if epochs > 0:
+        optimizer = torch.optim.AdamW(model.parameters(), lr=1e-3, weight_decay=1e-4)
+        criterion = MultiTaskLoss(class_weights=class_weights)
+        model.train()
+        for _ in range(epochs):
+            for pc, labels in train_loader:
+                pc = pc.to(device)
+                labels = {k: v.to(device) for k, v in labels.items()}
+                optimizer.zero_grad()
+                preds = model(pc)
+                loss, _ = criterion(preds, labels)
+                loss.backward()
+                optimizer.step()
 
-def run_benchmark(data_dir: str = "data/samples", output_dir: str = "evaluation_results"):
-    """Run all baselines and compare with our model."""
+    model.eval()
+    preds_all = {k: [] for k in ["interference_risk", "clearance_risk", "alignment_risk", "overall_risk_score", "risk_level"]}
+    targets_all = {k: [] for k in preds_all}
+
+    with torch.no_grad():
+        for pc, labels in test_loader:
+            preds = model(pc.to(device))
+            for k in preds_all:
+                pred_key = "failure_prob" if k == "overall_risk_score" and k not in preds else k
+                tgt_key = "failure_prob" if k == "overall_risk_score" and k not in labels else k
+                preds_all[k].extend(preds[pred_key].cpu().numpy().tolist())
+                targets_all[k].extend(labels[tgt_key].numpy().tolist())
+
+    return _summarize_metrics(method_name, preds_all, targets_all)
+
+
+def run_benchmark(
+    data_dir: str = "data/cad_samples",
+    output_dir: str = "evaluation_results",
+    num_points: int = 4096,
+    coord_scale: float = 100.0,
+    epochs: int = 15,
+):
+    """Run all three benchmark approaches on the same test split."""
     os.makedirs(output_dir, exist_ok=True)
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     print(f"[Benchmark] Device: {device}")
 
-    loaders = create_dataloaders(data_dir, batch_size=16, num_points=2048)
+    loaders = create_dataloaders(
+        data_dir,
+        batch_size=16,
+        num_points=num_points,
+        coord_scale=coord_scale,
+        balanced_sampling=True,
+    )
+    class_weights = loaders["train"].dataset.get_class_weights().to(device)
     results = []
 
-    # 1. Random baseline
-    print("\n[1/3] Random Baseline...")
-    results.append(random_baseline(loaders["test"]))
+    print("[1/3] Traditional Geometric Calculation Baseline...")
+    results.append(traditional_geometric_baseline(loaders["test"], coord_scale=coord_scale))
 
-    # 2. Hand-crafted MLP
-    print("[2/3] Hand-crafted MLP Baseline...")
-    mlp_model = HandcraftedMLPBaseline()
-    results.append(train_and_evaluate_baseline(
-        mlp_model, loaders["train"], loaders["test"], device,
-        epochs=30, method_name="MLP + Hand-crafted Features"))
+    print("[2/3] PointNet++ WITHOUT Assembly Relationship Module...")
+    pn2_no_rel = PointNet2WithoutRelation()
+    results.append(train_and_evaluate_model(
+        pn2_no_rel, loaders["train"], loaders["test"], device,
+        method_name="2. PointNet++ (No Relation Module)",
+        epochs=epochs, class_weights=class_weights,
+    ))
 
-    # 3. Vanilla PointNet
-    print("[3/3] Vanilla PointNet Baseline...")
-    pn_model = VanillaPointNet()
-    results.append(train_and_evaluate_baseline(
-        pn_model, loaders["train"], loaders["test"], device,
-        epochs=30, method_name="Vanilla PointNet"))
-
-    # 4. Our model (load from checkpoint if exists)
+    print("[3/3] PointNet++ WITH Assembly Relationship Module...")
     ckpt_path = "checkpoints/best_model.pth"
     if os.path.exists(ckpt_path):
-        print("[+] Loading our PointNet++ Assembly Fit Risk Model...")
-        from models.risk_predictor import AssemblyFitRiskModel
-        checkpoint = torch.load(ckpt_path, map_location=device, weights_only=False)
-        config = checkpoint["config"]
-        model_cfg = config["model"]
-        our_model = AssemblyFitRiskModel(
-            part_embed_dim=model_cfg.get("part_embed_dim", 16),
-            max_parts=model_cfg.get("max_parts", 8),
-            num_heads=model_cfg["relation"]["num_heads"],
-            relation_hidden_dim=model_cfg["relation"]["hidden_dim"],
-            risk_hidden_dims=model_cfg["risk_head"]["hidden_dims"],
-            dropout=0.0,
-        ).to(device)
-        our_model.load_state_dict(checkpoint["model_state_dict"])
-        results.append(train_and_evaluate_baseline(
-            our_model, loaders["train"], loaders["test"], device,
-            epochs=0, method_name="Ours (PointNet++ + Assembly Relation)"))
+        from models.predictor_pipeline import load_trained_model
+        pn2_rel, _ = load_trained_model(ckpt_path, device=device)
+        eval_epochs = 0
+    else:
+        pn2_rel = AssemblyFitRiskModel(backbone_type="pointnet++")
+        eval_epochs = epochs
 
-    # ── Print results table ──
-    print(f"\n{'='*90}")
-    print(f"{'Method':<40} {'Acc':>6} {'F1':>6} {'I_RMSE':>7} "
-          f"{'C_RMSE':>7} {'A_RMSE':>7} {'F_RMSE':>7}")
-    print(f"{'-'*90}")
+    results.append(train_and_evaluate_model(
+        pn2_rel, loaders["train"], loaders["test"], device,
+        method_name="3. PointNet++ + Assembly Relation",
+        epochs=eval_epochs, class_weights=class_weights,
+    ))
+
+    print(f"\n{'='*96}")
+    print(f"{'Method':<36} {'Acc':>6} {'BalAcc':>7} {'F1':>6} {'I_RMSE':>7} {'C_RMSE':>7} {'A_RMSE':>7} {'O_RMSE':>7}")
+    print(f"{'-'*96}")
     for r in results:
-        print(f"{r['method']:<40} {r['accuracy']:>6.3f} {r['f1_macro']:>6.3f} "
-              f"{r['interf_rmse']:>7.4f} {r['clear_rmse']:>7.4f} "
-              f"{r['align_rmse']:>7.4f} {r['fail_rmse']:>7.4f}")
-    print(f"{'='*90}")
+        print(
+            f"{r['method']:<36} {r['accuracy']:>6.3f} {r['balanced_accuracy']:>7.3f} "
+            f"{r['f1_macro']:>6.3f} {r['interf_rmse']:>7.4f} {r['clear_rmse']:>7.4f} "
+            f"{r['align_rmse']:>7.4f} {r['overall_rmse']:>7.4f}"
+        )
+    print(f"{'='*96}")
 
-    # Save results
     save_path = os.path.join(output_dir, "benchmark_results.json")
     with open(save_path, "w") as f:
         json.dump(results, f, indent=2)
-    print(f"\n  Saved: {save_path}")
-
+    print(f"Saved benchmark results: {save_path}")
     return results
 
 

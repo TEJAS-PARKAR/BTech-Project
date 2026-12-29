@@ -22,14 +22,14 @@ import torch.nn as nn
 import torch.optim as optim
 from torch.utils.data import DataLoader
 from typing import Dict, Optional
-from sklearn.metrics import balanced_accuracy_score, f1_score
 
 # Add project root to path
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from data.dataset_generator import generate_dataset
+from data.cad_synthetic_generator import generate_shaft_hole_cad_dataset, SyntheticNoiseConfig
 from data.dataset import create_dataloaders
 from models.risk_predictor import AssemblyFitRiskModel, MultiTaskLoss
+from sklearn.metrics import f1_score, balanced_accuracy_score
 
 
 def load_config(config_path: str = "training/config.yaml") -> Dict:
@@ -70,19 +70,6 @@ def create_scheduler(optimizer: optim.Optimizer, config: Dict):
         raise ValueError(f"Unknown scheduler: {sched_type}")
 
     return scheduler, sched_type
-
-
-def get_risk_class_weights(dataset) -> torch.Tensor:
-    """Compute mean-one inverse-frequency weights from the training split."""
-    risk_levels = [dataset.all_labels[index]["risk_level"]
-                   for index in dataset.indices]
-    class_counts = np.bincount(risk_levels, minlength=3)
-    class_weights = class_counts.sum() / (
-        len(class_counts) * np.maximum(class_counts, 1))
-    print(f"[Train] Risk-level counts: {class_counts.tolist()}")
-    print(f"[Train] Risk-level loss weights: "
-          f"{class_weights.round(3).tolist()}")
-    return torch.tensor(class_weights, dtype=torch.float32)
 
 
 def train_one_epoch(model: nn.Module, loader: DataLoader,
@@ -132,9 +119,11 @@ def validate(model: nn.Module, loader: DataLoader,
              ) -> Dict[str, float]:
     """Run validation."""
     model.eval()
-    total_losses = {}
+    total_samples = 0
     num_batches = 0
-    all_predictions = []
+    correct = 0
+    total = 0
+    all_preds = []
     all_targets = []
 
     for point_clouds, labels in loader:
@@ -148,16 +137,16 @@ def validate(model: nn.Module, loader: DataLoader,
             total_losses[k] = total_losses.get(k, 0) + v
         num_batches += 1
 
-        all_predictions.append(predictions["risk_level"].cpu().numpy())
-        all_targets.append(labels["risk_level"].cpu().numpy())
+        # Classification accuracy
+        correct += (predictions["risk_level"] == labels["risk_level"]).sum().item()
+        total += labels["risk_level"].shape[0]
+        all_preds.extend(predictions["risk_level"].cpu().numpy().tolist())
+        all_targets.extend(labels["risk_level"].cpu().numpy().tolist())
 
-    avg_losses = {k: v / num_batches for k, v in total_losses.items()}
-    targets = np.concatenate(all_targets)
-    predictions = np.concatenate(all_predictions)
-    avg_losses["classification_accuracy"] = float(np.mean(predictions == targets))
-    avg_losses["f1_macro"] = f1_score(
-        targets, predictions, labels=[0, 1, 2], average="macro", zero_division=0)
-    avg_losses["balanced_accuracy"] = balanced_accuracy_score(targets, predictions)
+    avg_losses = {k: v / max(num_batches, 1) for k, v in total_losses.items()}
+    avg_losses["classification_accuracy"] = correct / max(total, 1)
+    avg_losses["macro_f1"] = float(f1_score(all_targets, all_preds, average="macro", zero_division=0))
+    avg_losses["balanced_accuracy"] = float(balanced_accuracy_score(all_targets, all_preds)) if all_targets else 0.0
     return avg_losses
 
 
@@ -168,27 +157,41 @@ def train(config_path: str = "training/config.yaml"):
     data_cfg = config["data"]
     model_cfg = config["model"]
 
+    # Reproducibility
+    seed = int(train_cfg.get("seed", data_cfg.get("seed", 42)))
+    np.random.seed(seed)
+    torch.manual_seed(seed)
+    if torch.cuda.is_available():
+        torch.cuda.manual_seed_all(seed)
+
     # Device
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    print(f"[Train] Using device: {device}")
+    print(f"[Train] Using device: {device} (seed={seed})")
 
-    # ── Step 1: Generate dataset if needed ──
+    # ── Step 1: Generate CAD synthetic dataset if needed ──
     data_dir = data_cfg["data_dir"]
     labels_path = os.path.join(data_dir, "labels.json")
-    total_samples = (data_cfg["num_assemblies_train"] +
-                     data_cfg["num_assemblies_val"] +
-                     data_cfg["num_assemblies_test"])
+    total_samples = data_cfg.get(
+        "num_samples",
+        data_cfg.get("num_assemblies_train", 700)
+        + data_cfg.get("num_assemblies_val", 150)
+        + data_cfg.get("num_assemblies_test", 150),
+    )
 
     if not os.path.exists(labels_path):
-        print(f"[Train] Generating {total_samples} synthetic assemblies...")
-        generate_dataset(
-            num_samples=total_samples,
-            n_points=data_cfg["num_points"],
-            assembly_types=data_cfg.get("assembly_types"),
-            save_dir=data_dir,
-            noise_std=data_cfg.get("noise_std", 0.002),
+        print(f"[Train] Generating {total_samples} CAD-driven synthetic assemblies...")
+        noise_cfg = SyntheticNoiseConfig(
+            coord_noise_std_mm=data_cfg.get("noise_std", 0.01),
             normal_noise_std=data_cfg.get("normal_noise_std", 0.01),
-            seed=42,
+            dropout_ratio=data_cfg.get("dropout_ratio", 0.05),
+        )
+        generate_shaft_hole_cad_dataset(
+            num_samples=total_samples,
+            points_per_part=data_cfg.get("points_per_part", data_cfg["num_points"] // 2),
+            save_dir=data_dir,
+            noise_cfg=noise_cfg,
+            num_base_designs=data_cfg.get("num_base_designs", 50),
+            seed=seed,
         )
     else:
         print(f"[Train] Dataset already exists at {data_dir}")
@@ -198,14 +201,22 @@ def train(config_path: str = "training/config.yaml"):
         data_dir=data_dir,
         batch_size=train_cfg["batch_size"],
         num_points=data_cfg["num_points"],
+        coord_scale=data_cfg.get("coord_scale", 100.0),
         num_workers=0,
-        pin_memory=(device.type == "cuda"),
+        balanced_sampling=train_cfg.get("balanced_sampling", True),
+        seed=seed,
     )
 
     # ── Step 3: Create model ──
+    pn_cfg = model_cfg.get("pointnet", {})
     model = AssemblyFitRiskModel(
+        backbone_type=model_cfg.get("backbone_type", "pointnet"),
         part_embed_dim=model_cfg.get("part_embed_dim", 16),
         max_parts=model_cfg.get("max_parts", 8),
+        point_feat_dim=pn_cfg.get("point_feat_dim", 256),
+        global_feat_dim=pn_cfg.get("global_feat_dim", 1024),
+        use_tnet_input=pn_cfg.get("use_tnet_input", True),
+        use_tnet_feature=pn_cfg.get("use_tnet_feature", True),
         num_heads=model_cfg["relation"]["num_heads"],
         relation_hidden_dim=model_cfg["relation"]["hidden_dim"],
         risk_hidden_dims=model_cfg["risk_head"]["hidden_dims"],
@@ -213,16 +224,16 @@ def train(config_path: str = "training/config.yaml"):
     ).to(device)
 
     param_counts = model.get_num_parameters()
-    print(f"\n[Train] Model parameters:")
+    print(f"\n[Train] Model parameters ({model.backbone_type.upper()} Backbone):")
     for k, v in param_counts.items():
         print(f"  {k}: {v:,}")
 
     # ── Step 4: Loss, optimizer, scheduler ──
-    class_weights = get_risk_class_weights(loaders["train"].dataset)
-    criterion = MultiTaskLoss(
-        weights=train_cfg.get("loss_weights"),
-        class_weights=class_weights,
-    ).to(device)
+    class_weights = None
+    if train_cfg.get("use_class_weights", True):
+        class_weights = loaders["train"].dataset.get_class_weights().to(device)
+        print(f"[Train] Using class weights: {[round(float(w), 3) for w in class_weights]}")
+    criterion = MultiTaskLoss(weights=train_cfg.get("loss_weights"), class_weights=class_weights)
     optimizer = create_optimizer(model, config)
     scheduler, sched_type = create_scheduler(optimizer, config)
 
@@ -231,7 +242,6 @@ def train(config_path: str = "training/config.yaml"):
     os.makedirs(checkpoint_dir, exist_ok=True)
 
     best_val_loss = float("inf")
-    best_val_macro_f1 = -1.0
     patience_counter = 0
     patience = train_cfg.get("early_stopping_patience", 15)
     warmup_epochs = train_cfg.get("warmup_epochs", 5)
@@ -269,9 +279,9 @@ def train(config_path: str = "training/config.yaml"):
               f"({epoch_time:.1f}s) lr={current_lr:.6f}")
         print(f"  Train Loss: {train_losses['total_loss']:.4f}")
         print(f"  Val   Loss: {val_losses['total_loss']:.4f}  "
-              f"Accuracy: {val_losses['classification_accuracy']:.2%}  "
-              f"Macro-F1: {val_losses['f1_macro']:.4f}  "
-              f"Balanced Acc: {val_losses['balanced_accuracy']:.4f}")
+              f"Acc: {val_losses['classification_accuracy']:.2%}  "
+              f"BalAcc: {val_losses['balanced_accuracy']:.2%}  "
+              f"MacroF1: {val_losses['macro_f1']:.4f}")
         print(f"{'='*70}\n")
 
         history["train"].append(train_losses)
@@ -285,16 +295,8 @@ def train(config_path: str = "training/config.yaml"):
                 scheduler.step()
 
         # Checkpointing
-        improved = (
-            val_losses["f1_macro"] > best_val_macro_f1 + 1e-6
-            or (
-                np.isclose(val_losses["f1_macro"], best_val_macro_f1, atol=1e-6)
-                and val_losses["total_loss"] < best_val_loss
-            )
-        )
-        if improved:
+        if val_losses["total_loss"] < best_val_loss:
             best_val_loss = val_losses["total_loss"]
-            best_val_macro_f1 = val_losses["f1_macro"]
             patience_counter = 0
             if train_cfg.get("save_best", True):
                 save_path = os.path.join(checkpoint_dir, "best_model.pth")
@@ -303,8 +305,6 @@ def train(config_path: str = "training/config.yaml"):
                     "model_state_dict": model.state_dict(),
                     "optimizer_state_dict": optimizer.state_dict(),
                     "val_loss": best_val_loss,
-                    "val_macro_f1": best_val_macro_f1,
-                    "val_balanced_accuracy": val_losses["balanced_accuracy"],
                     "config": config,
                 }, save_path)
                 print(f"  ✓ Saved best model (val_loss={best_val_loss:.4f})")

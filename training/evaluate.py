@@ -18,7 +18,7 @@ import torch.nn as nn
 from typing import Dict, List
 from sklearn.metrics import (
     accuracy_score, balanced_accuracy_score, f1_score, roc_auc_score,
-    confusion_matrix, classification_report, mean_squared_error,
+    confusion_matrix, classification_report, mean_squared_error, mean_absolute_error,
 )
 import matplotlib
 matplotlib.use("Agg")
@@ -72,20 +72,24 @@ def compute_metrics(preds: Dict[str, np.ndarray],
     """Compute all evaluation metrics."""
     metrics = {}
 
-    # ── Regression metrics (RMSE) ──
+    # ── Regression metrics (MAE & RMSE) ──
     for key in ["interference_risk", "clearance_risk",
                 "alignment_risk", "failure_prob"]:
-        rmse = np.sqrt(mean_squared_error(targets[key], preds[key]))
+        mae = float(mean_absolute_error(targets[key], preds[key]))
+        rmse = float(np.sqrt(mean_squared_error(targets[key], preds[key])))
+        metrics[f"{key}_mae"] = mae
         metrics[f"{key}_rmse"] = rmse
+    metrics["overall_risk_score_mae"] = metrics["failure_prob_mae"]
+    metrics["overall_risk_score_rmse"] = metrics["failure_prob_rmse"]
 
     # ── Classification metrics ──
     y_true = targets["risk_level"]
     y_pred = preds["risk_level"]
 
-    metrics["classification_accuracy"] = accuracy_score(y_true, y_pred)
-    metrics["balanced_accuracy"] = balanced_accuracy_score(y_true, y_pred)
-    metrics["f1_macro"] = f1_score(y_true, y_pred, average="macro", zero_division=0)
-    metrics["f1_weighted"] = f1_score(y_true, y_pred, average="weighted", zero_division=0)
+    metrics["classification_accuracy"] = float(accuracy_score(y_true, y_pred))
+    metrics["balanced_accuracy"] = float(balanced_accuracy_score(y_true, y_pred))
+    metrics["f1_macro"] = float(f1_score(y_true, y_pred, average="macro", zero_division=0))
+    metrics["f1_weighted"] = float(f1_score(y_true, y_pred, average="weighted", zero_division=0))
 
     # Per-class report
     report = classification_report(
@@ -182,9 +186,15 @@ def evaluate(checkpoint_path: str = "checkpoints/best_model.pth",
     config = checkpoint["config"]
     model_cfg = config["model"]
 
+    pn_cfg = model_cfg.get("pointnet", {})
     model = AssemblyFitRiskModel(
+        backbone_type=model_cfg.get("backbone_type", "pointnet"),
         part_embed_dim=model_cfg.get("part_embed_dim", 16),
         max_parts=model_cfg.get("max_parts", 8),
+        point_feat_dim=pn_cfg.get("point_feat_dim", 256),
+        global_feat_dim=pn_cfg.get("global_feat_dim", 1024),
+        use_tnet_input=pn_cfg.get("use_tnet_input", True),
+        use_tnet_feature=pn_cfg.get("use_tnet_feature", True),
         num_heads=model_cfg["relation"]["num_heads"],
         relation_hidden_dim=model_cfg["relation"]["hidden_dim"],
         risk_hidden_dims=model_cfg["risk_head"]["hidden_dims"],
@@ -192,13 +202,16 @@ def evaluate(checkpoint_path: str = "checkpoints/best_model.pth",
     ).to(device)
 
     model.load_state_dict(checkpoint["model_state_dict"])
-    print(f"  Loaded model from epoch {checkpoint['epoch']}")
+    print(f"  Loaded {model.backbone_type.upper()} model from epoch {checkpoint['epoch']}")
 
     # ── Load test data ──
     loaders = create_dataloaders(
         data_dir=data_dir,
         batch_size=32,
         num_points=config["data"]["num_points"],
+        coord_scale=config["data"].get("coord_scale", 100.0),
+        balanced_sampling=False,
+        seed=config["data"].get("seed", 42),
     )
 
     # ── Run inference ──
@@ -214,13 +227,15 @@ def evaluate(checkpoint_path: str = "checkpoints/best_model.pth",
     print("EVALUATION RESULTS")
     print(f"{'='*60}")
     print(f"\n  Classification Accuracy: {metrics['classification_accuracy']:.2%}")
-    print(f"  Balanced Accuracy:       {metrics['balanced_accuracy']:.4f}")
+    print(f"  Balanced Accuracy:       {metrics['balanced_accuracy']:.2%}")
     print(f"  F1-Score (Macro):        {metrics['f1_macro']:.4f}")
     print(f"  F1-Score (Weighted):     {metrics['f1_weighted']:.4f}")
-    print(f"\n  Regression RMSE:")
+    print(f"\n  Regression MAE & RMSE:")
     for key in ["interference_risk", "clearance_risk",
                 "alignment_risk", "failure_prob"]:
-        print(f"    {key:25s}: RMSE={metrics[f'{key}_rmse']:.4f}  "
+        label_name = "overall_risk_score" if key == "failure_prob" else key
+        print(f"    {label_name:25s}: MAE={metrics[f'{key}_mae']:.4f}  "
+              f"RMSE={metrics[f'{key}_rmse']:.4f}  "
               f"AUC={metrics.get(f'{key}_auc', 'N/A')}")
     print(f"\n  Per-Class Report:")
     for cls_name in ["Low", "Medium", "High"]:
@@ -250,6 +265,93 @@ def evaluate(checkpoint_path: str = "checkpoints/best_model.pth",
 
     print(f"\n[Evaluate] Evaluation complete! Results in {output_dir}/")
     return metrics
+
+
+@torch.no_grad()
+def evaluate_robustness(
+    checkpoint_path: str = "checkpoints/best_model.pth",
+    data_dir: str = "data/cad_samples",
+    noise_levels_mm: List[float] = None,
+    point_counts: List[int] = None,
+) -> Dict:
+    """
+    Evaluate model robustness across varying coordinate noise levels (mm)
+    and point cloud densities on the test split.
+    """
+    if noise_levels_mm is None:
+        noise_levels_mm = [0.0, 0.01, 0.03, 0.05]
+    if point_counts is None:
+        point_counts = [4096, 2048, 1024]
+
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    checkpoint = torch.load(checkpoint_path, map_location=device, weights_only=False)
+    config = checkpoint["config"]
+    model_cfg = config["model"]
+    coord_scale = config["data"].get("coord_scale", 100.0)
+
+    pn_cfg = model_cfg.get("pointnet", {})
+    model = AssemblyFitRiskModel(
+        backbone_type=model_cfg.get("backbone_type", "pointnet++"),
+        part_embed_dim=model_cfg.get("part_embed_dim", 16),
+        max_parts=model_cfg.get("max_parts", 8),
+        point_feat_dim=pn_cfg.get("point_feat_dim", 256),
+        global_feat_dim=pn_cfg.get("global_feat_dim", 1024),
+        use_tnet_input=pn_cfg.get("use_tnet_input", True),
+        use_tnet_feature=pn_cfg.get("use_tnet_feature", True),
+        num_heads=model_cfg["relation"]["num_heads"],
+        relation_hidden_dim=model_cfg["relation"]["hidden_dim"],
+        risk_hidden_dims=model_cfg["risk_head"]["hidden_dims"],
+        dropout=0.0,
+    ).to(device)
+    model.load_state_dict(checkpoint["model_state_dict"])
+    model.eval()
+
+    results = {"noise_sweep": [], "density_sweep": []}
+    loaders = create_dataloaders(
+        data_dir=data_dir,
+        batch_size=32,
+        num_points=config["data"]["num_points"],
+        coord_scale=coord_scale,
+        balanced_sampling=False,
+        seed=config["data"].get("seed", 42),
+    )
+
+    for noise_mm in noise_levels_mm:
+        all_preds, all_targets = [], []
+        noise_scaled = noise_mm / coord_scale
+        for pc, labels in loaders["test"]:
+            pc = pc.clone()
+            if noise_scaled > 0:
+                pc[:, :, :3] += torch.randn_like(pc[:, :, :3]) * noise_scaled
+            preds = model(pc.to(device))
+            all_preds.extend(preds["risk_level"].cpu().numpy().tolist())
+            all_targets.extend(labels["risk_level"].numpy().tolist())
+        results["noise_sweep"].append({
+            "noise_mm": noise_mm,
+            "accuracy": float(accuracy_score(all_targets, all_preds)),
+            "balanced_accuracy": float(balanced_accuracy_score(all_targets, all_preds)),
+            "f1_macro": float(f1_score(all_targets, all_preds, average="macro", zero_division=0)),
+        })
+
+    for n_pts in point_counts:
+        d_loaders = create_dataloaders(
+            data_dir=data_dir,
+            batch_size=32,
+            num_points=n_pts,
+            coord_scale=coord_scale,
+            balanced_sampling=False,
+            seed=config["data"].get("seed", 42),
+        )
+        preds, targets = run_inference(model, d_loaders["test"], device)
+        m = compute_metrics(preds, targets)
+        results["density_sweep"].append({
+            "num_points": n_pts,
+            "accuracy": m["classification_accuracy"],
+            "balanced_accuracy": m["balanced_accuracy"],
+            "f1_macro": m["f1_macro"],
+        })
+
+    return results
 
 
 if __name__ == "__main__":

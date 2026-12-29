@@ -1,124 +1,88 @@
-# Assembly Fit Risk Prediction using PointNet++
+# CAD-Based Mechanical Assembly Fit-Risk Prediction Using PointNet++
 
-> Deep Learning-based Assembly Fit Risk Assessment from 3D Point Clouds
+A deep learning and computational geometry system for predicting **fit-risk indicators** (interference, clearance, alignment, and overall fit-risk category) on two-component mechanical joints from CAD files and 3D point clouds.
 
 ---
 
-## 🎯 Problem Statement
+## Key Capabilities
 
-Mechanical assemblies require precise dimensional fit between mating components. Traditional inspection methods (manual measurement, ICP registration) cannot predict assembly fit risk **before physical assembly**. Existing deep learning approaches focus on either:
-- Point cloud registration only (ICP, DCP, PointNetLK)
-- Object detection/classification (PointNet, Faster R-CNN)
-- Joint prediction without tolerance analysis (JoinABLe)
-- Disassembly direction only (AssemblyNet)
+1. **Dual CAD Input Workflows (`cad/`)**:
+   - **Workflow A (Single Assembled CAD)**: Loads a single CAD/mesh file (`STEP`, `STP`, `IGES`, `IGS`, `STL`, `OBJ`, `PLY`, `3MF`, `GLB`, `GLTF`) containing two assembled components, separates them, and preserves their relative positions.
+   - **Workflow B (Two Separate CAD Files)**: Loads Part A and Part B separately and applies an explicit user-supplied relative translation and rotation (or assembly metadata). Experimental centroid auto-fit is available only as an optional suggestion and never used silently.
+2. **Common Scale-Preserving 7D Point-Cloud Representation**:
+   - `(x, y, z, nx, ny, nz, part_id)` in millimeters, sampled separately per component (`2048` points per part by default -> `4096` points total).
+   - Preserves physical dimensions across assemblies (no per-sample unit-sphere normalization).
+3. **CAD-Driven Synthetic Shaft-in-Hole Generator (`data/cad_synthetic_generator.py`)**:
+   - Parametric cylindrical shaft + cylindrical hole housing meshes with controlled variations in shaft diameter, hole diameter, lateral offset, angular misalignment, engagement depth, coordinate noise, dropout, and partial visibility.
+4. **Geometric Ground-Truth Labels (`data/geometric_labels.py`)**:
+   - Computes exact diametral clearance $C = D_{\text{hole}} - D_{\text{shaft}}$, geometric penetration, minimum surface separation, axis displacement, and angular deviation using configurable physical thresholds.
+   - Distinguishes geometric fit-risk scores from calibrated physical failure probabilities.
+5. **PointNet++ + Assembly Relationship Architecture (`models/`)**:
+   - `PointNet2Backbone` (Multi-Scale Grouping Set Abstraction) + `PartEmbedding` + `AssemblyRelationModule` (Cross-Part Attention & `InterfaceExtractor`) + `RiskPredictionHead`.
+   - Retains `PointNetBackbone` (with T-Nets) for architectural comparison.
+6. **Leakage-Free Training, Evaluation & Baselines (`training/`, `experiments/`)**:
+   - Splits by `design_id` so test samples contain unseen base CAD geometries.
+   - Handles class imbalance via inverse-frequency class weights and `WeightedRandomSampler`.
+   - Benchmarks Traditional Geometric Calculation vs. PointNet++ (without Relation Module) vs. PointNet++ (with Relation Module).
 
-**None** of them predict **assembly fit quality** including interference, clearance, alignment, and failure risk.
+---
 
-## 🚀 Our Approach
-
-We use **PointNet++** extended with a novel **Assembly Relationship Analysis Module** to directly predict fit risk from 7D point clouds:
-
-```
-Input: Point Cloud (x, y, z, nx, ny, nz, part_id)
-    → Point Cloud Preprocessing
-    → PointNet++ Feature Learning (Hierarchical MSG Set Abstraction)
-    → Assembly Relationship Analysis (Cross-Part Attention + Interface Reasoning)
-    → Multi-Task Risk Prediction
-    → Interference Risk | Clearance Risk | Alignment Risk | Fit Failure Probability
-    → Low / Medium / High Risk Classification
-```
-
-## 📁 Project Structure
+## Project Structure
 
 ```
 btechproject/
+├── cad/
+│   ├── cad_loader.py               # Workflow A & B CAD loading (STEP/IGES/STL/OBJ)
+│   └── point_sampler.py            # Scale-preserving 7D point cloud sampling
 ├── data/
-│   ├── dataset_generator.py      # Synthetic CAD assembly generator
-│   ├── dataset.py                # PyTorch Dataset & DataLoader
-│   └── samples/                  # Generated point cloud data
+│   ├── cad_synthetic_generator.py  # Parametric shaft-in-hole CAD dataset generator
+│   ├── geometric_labels.py         # Exact geometric measurements & configurable risk labels
+│   ├── dataset.py                  # Leakage-free PyTorch Dataset & balanced DataLoaders
+│   └── dataset_generator.py        # Legacy analytical generator (preserved)
 ├── models/
-│   ├── pointnet2_utils.py        # PointNet++ building blocks (FPS, Ball Query, SA)
-│   ├── backbone.py               # PointNet++ backbone for 7D input
-│   ├── assembly_relation.py      # Cross-Part Attention & Interface Analysis
-│   └── risk_predictor.py         # Multi-task risk prediction + full model
+│   ├── pointnet2_utils.py          # PointNet++ FPS, Ball Query, SetAbstractionMSG
+│   ├── pointnet_utils.py           # Canonical PointNet T-Net & regularizer
+│   ├── backbone.py                 # PointNet2Backbone & PointNetBackbone
+│   ├── assembly_relation.py        # Cross-part attention & interface extraction
+│   ├── risk_predictor.py           # Multi-task head & class-weighted loss
+│   └── predictor_pipeline.py       # Unified CAD-to-risk inference & direct geometry
 ├── training/
-│   ├── train.py                  # Training pipeline
-│   ├── evaluate.py               # Evaluation & metrics
-│   └── config.yaml               # Hyperparameters
-├── visualizer/
-│   ├── app.py                    # Streamlit interactive dashboard
-│   ├── cad_utils.py              # CAD mesh sampling and rigid auto-fit
-│   └── plot_utils.py             # 3D Plotly visualization utilities
+│   ├── config.yaml                 # Hyperparameters & physical scaling settings
+│   ├── train.py                    # Reproducible training with early stopping
+│   └── evaluate.py                 # Accuracy, BalAcc, Macro-F1, MAE/RMSE & robustness
 ├── experiments/
-│   └── benchmark_comparison.py   # Baseline comparison
-├── requirements.txt
-└── README.md
+│   └── benchmark_comparison.py     # Geometric baseline vs PointNet++ ablations
+├── visualizer/
+│   ├── app.py                      # Streamlit 3D dashboard (Workflow A, B, .npy, synthetic)
+│   └── plot_utils.py               # Plotly 3D & gauge utilities
+├── tests/
+│   └── test_cad_pipeline.py        # Automated pytest suite
+└── test_pipeline.py                # End-to-end model smoke test
 ```
 
-## 🔧 Setup
+---
+
+## Quickstart
 
 ```bash
-# Install dependencies
+# 1. Install dependencies
 pip install -r requirements.txt
 
-# Generate synthetic dataset
-python data/dataset_generator.py --num_samples 4000 --n_points 2048
+# 2. Run automated tests
+pytest tests/test_cad_pipeline.py -v
 
-# Train the model
+# 3. Generate synthetic CAD dataset (e.g., 10,000 samples)
+python data/cad_synthetic_generator.py --num_samples 10000 --points_per_part 2048 --save_dir data/cad_samples
+
+# 4. Train PointNet++ model
 python training/train.py --config training/config.yaml
 
-# Evaluate on test set
-python training/evaluate.py --checkpoint checkpoints/best_model.pth
+# 5. Evaluate on unseen test designs
+python training/evaluate.py --checkpoint checkpoints/best_model.pth --data_dir data/cad_samples
 
-# Run benchmark comparison
+# 6. Run baseline comparison (Geometric vs PointNet++ w/o Relation vs PointNet++ w/ Relation)
 python experiments/benchmark_comparison.py
 
-# Launch interactive dashboard
+# 7. Launch interactive dashboard
 streamlit run visualizer/app.py
 ```
-
-## Auto-Fit Two CAD Parts
-
-The dashboard uses the same launch command above. In **Input Mode**, choose **Convert CAD Mesh**, upload Part A and Part B as separate files, choose 2048 or 4096 output points, then select **Auto-fit parts**. The app searches for up to three rigid placement candidates; choose one under **Suggested Placement** to view the combined point cloud and geometry indicators.
-
-Supported mesh formats are STL, OBJ, PLY, GLB, and GLTF. Each uploaded file must contain one watertight solid. Native STEP and IGES files must first be exported to one of these tessellated mesh formats. Auto-fit changes only rotation and translation, not part dimensions. The solver is a heuristic, not a guarantee of functional mating; units are taken from the uploaded files and are not inferred. Overlap, contact, and gap values are approximate geometry indicators, not calibrated failure probabilities or tolerance checks.
-
-The auto-fit implementation uses the existing `scipy` and `trimesh` dependencies in `requirements.txt`; no separate CAD fitting command or additional package installation is needed. After changing dependencies, install them with `pip install -r requirements.txt` and launch the dashboard with `streamlit run visualizer/app.py`.
-
-## 🏗️ Architecture Details
-
-### PointNet++ Backbone (7D Input Adaptation)
-- **Part ID Embedding**: Learnable 16-dim embedding for categorical part identifiers
-- **SA Layer 1 (MSG)**: 2048 → 512 points, radii [0.1, 0.2, 0.4], output 320-dim features
-- **SA Layer 2 (MSG)**: 512 → 128 points, radii [0.2, 0.4, 0.8], output 640-dim features
-- **Global SA**: 128 → 1 global vector (1024-dim)
-
-### Assembly Relationship Module
-- **Interface Extractor**: Nearest-neighbor distance field, proximity masks, normal compatibility
-- **Cross-Part Attention**: Bidirectional multi-head attention (4 heads) between Part A ↔ Part B
-- **Relational Fusion**: Concatenates attended part features + global feature + interface statistics
-
-### Multi-Task Risk Head
-| Output | Type | Activation | Loss |
-|--------|------|-----------|------|
-| Interference Risk | Regression [0,1] | Sigmoid | MSE |
-| Clearance Risk | Regression [0,1] | Sigmoid | MSE |
-| Alignment Risk | Regression [0,1] | Sigmoid | MSE |
-| Failure Probability | Regression [0,1] | Sigmoid | BCE |
-| Risk Level | 3-class | Softmax | Cross-Entropy |
-
-### Combined Loss
-$$\mathcal{L} = \lambda_1 \mathcal{L}_{interf} + \lambda_2 \mathcal{L}_{clear} + \lambda_3 \mathcal{L}_{align} + \lambda_4 \mathcal{L}_{fail} + \lambda_5 \mathcal{L}_{CE}$$
-
-## 📊 Synthetic Dataset
-
-Four assembly archetypes with parametric tolerance defects:
-
-| Type | Description | Defect Simulation |
-|------|-------------|-------------------|
-| Shaft & Hole | Cylindrical fit | Radial expansion/contraction, tilt |
-| Flange Joint | Bolted mating | Gap variation, angular offset |
-| Peg-in-Hole | Prismatic insertion | Interference/clearance, eccentricity |
-| Dovetail | Sliding joint | Width deviation, misalignment |
-
-
